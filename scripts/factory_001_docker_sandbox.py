@@ -650,7 +650,11 @@ check cpu-limit test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
 check host-canary-hidden test ! -e "$1"
 check docker-socket-hidden test ! -S /var/run/docker.sock
 check docker-run-socket-hidden test ! -S /run/docker.sock
-check workspace-readable test -r "$2"
+if ! test -r "$2"; then
+  printf 'FACTORY001_PROBE_FAILED=workspace-readable uid=%s ' "$(id -u)" >&2
+  stat -c 'mode=%a owner=%u:%g' "$2" >&2
+  exit 40
+fi
 check workspace-traversable test -x "$2"
 if /bin/sh -c ': > "$2/.factory001-write-test"' 2>/dev/null; then
   printf '%s\\n' FACTORY001_PROBE_FAILED=workspace-writable >&2
