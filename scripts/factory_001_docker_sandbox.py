@@ -629,31 +629,42 @@ def _require(condition: bool, detail: str) -> None:
 def _security_probe_script() -> str:
     return """\
 set -eu
-test "$(id -u)" = "10001"
-test -x /usr/bin/timeout
-test -x /usr/bin/openssl
-grep -Eq '^Seccomp:[[:space:]]*2$' /proc/self/status
-grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
-grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status
-test "$(cat /sys/fs/cgroup/memory.max)" = "2147483648"
-test "$(cat /sys/fs/cgroup/memory.swap.max)" = "0"
-test "$(cat /sys/fs/cgroup/pids.max)" = "64"
-test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
-test ! -e "$1"
-test ! -S /var/run/docker.sock
-test ! -S /run/docker.sock
-test -r "$2"
-test -x "$2"
+check() {
+  label=$1
+  shift
+  if ! "$@"; then
+    printf 'FACTORY001_PROBE_FAILED=%s\\n' "$label" >&2
+    exit 40
+  fi
+}
+check uid-10001 test "$(id -u)" = "10001"
+check timeout-tool test -x /usr/bin/timeout
+check openssl-tool test -x /usr/bin/openssl
+check seccomp-default grep -Eq '^Seccomp:[[:space:]]*2$' /proc/self/status
+check no-new-privileges grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
+check zero-capabilities grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status
+check memory-limit test "$(cat /sys/fs/cgroup/memory.max)" = "2147483648"
+check swap-disabled test "$(cat /sys/fs/cgroup/memory.swap.max)" = "0"
+check pids-limit test "$(cat /sys/fs/cgroup/pids.max)" = "64"
+check cpu-limit test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
+check host-canary-hidden test ! -e "$1"
+check docker-socket-hidden test ! -S /var/run/docker.sock
+check docker-run-socket-hidden test ! -S /run/docker.sock
+check workspace-readable test -r "$2"
+check workspace-traversable test -x "$2"
 if /bin/sh -c ': > "$2/.factory001-write-test"' 2>/dev/null; then
+  printf '%s\\n' FACTORY001_PROBE_FAILED=workspace-writable >&2
   exit 33
 fi
-test -z "${COPILOT_GITHUB_TOKEN+x}"
-test -z "${GH_TOKEN+x}"
-test -z "${GITHUB_TOKEN+x}"
+check copilot-token-absent test -z "${COPILOT_GITHUB_TOKEN+x}"
+check gh-token-absent test -z "${GH_TOKEN+x}"
+check github-token-absent test -z "${GITHUB_TOKEN+x}"
 if /bin/sh -c ': > /home/copilot/.factory001-write-test' 2>/dev/null; then
+  printf '%s\\n' FACTORY001_PROBE_FAILED=rootfs-writable >&2
   exit 31
 fi
 if /usr/bin/timeout 3 /usr/bin/openssl s_client -connect 1.1.1.1:443 -brief </dev/null >/dev/null 2>&1; then
+  printf '%s\\n' FACTORY001_PROBE_FAILED=network-egress-available >&2
   exit 32
 fi
 printf '%s\\n' FACTORY001_NEGATIVE_CONTROLS_PASS
