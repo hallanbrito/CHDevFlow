@@ -14,7 +14,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from typing import Mapping, Sequence
+from typing import BinaryIO, Mapping, Sequence
 from uuid import uuid4
 
 
@@ -27,11 +27,13 @@ IMAGE_REPOSITORY = "ghcr.io/github/copilot-cli"
 WORKSPACE_TARGET = "/home/copilot/workspace"
 CONTAINER_USER = "10001:10001"
 MEMORY_BYTES = 2 * 1024 * 1024 * 1024
+OUTPUT_LIMIT_BYTES = 64 * 1024
 TMPFS_DEFAULT_SIZE_BYTES = 16 * 1024 * 1024
 TMPFS_SIZE_BYTES = 1024 * 1024 * 1024
 PID_LIMIT = 64
 CPU_LIMIT = "1"
 MAX_COMMAND_SECONDS = 60
+STARTUP_GRACE_SECONDS = 5
 _CONTAINER_ID = re.compile(r"^[0-9a-f]{12,64}$")
 _CREDENTIAL_ENV_VARS = (
     "COPILOT_GITHUB_TOKEN",
@@ -69,6 +71,62 @@ class ContainerResult:
     timed_out: bool
     cancelled: bool
     removed: bool
+    started: bool
+    stopped: bool
+    stdout_truncated: bool
+    stderr_truncated: bool
+
+
+class _BoundedOutput(threading.Thread):
+    def __init__(self, stream: BinaryIO) -> None:
+        super().__init__(daemon=True)
+        self._stream = stream
+        self._content = bytearray()
+        self.truncated = False
+
+    def run(self) -> None:
+        try:
+            while chunk := self._stream.read(8192):
+                remaining = OUTPUT_LIMIT_BYTES - len(self._content)
+                if remaining > 0:
+                    self._content.extend(chunk[:remaining])
+                if len(chunk) > remaining:
+                    self.truncated = True
+        finally:
+            self._stream.close()
+
+    def text(self) -> str:
+        self.join(timeout=5)
+        if self.is_alive():
+            raise SandboxError("Não foi possível encerrar a captura limitada de saída.")
+        return self._content.decode("utf-8", errors="replace")
+
+
+def _start_bounded_process(
+    arguments: Sequence[str], environment: Mapping[str, str]
+) -> tuple[subprocess.Popen[bytes], _BoundedOutput, _BoundedOutput]:
+    process = subprocess.Popen(
+        list(arguments),
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=environment,
+    )
+    if process.stdout is None or process.stderr is None:
+        process.kill()
+        process.wait()
+        raise SandboxError("Não foi possível limitar stdout/stderr do processo.")
+    stdout = _BoundedOutput(process.stdout)
+    stderr = _BoundedOutput(process.stderr)
+    stdout.start()
+    stderr.start()
+    return process, stdout, stderr
+
+
+def _bounded_process_output(
+    stdout: _BoundedOutput, stderr: _BoundedOutput
+) -> tuple[str, str]:
+    return stdout.text(), stderr.text()
 
 
 def _platform_arch(machine: str | None = None) -> str:
@@ -110,6 +168,12 @@ def _workspace_path(workspace: Path) -> Path:
     return resolved
 
 
+def _prepare_workspace(workspace: Path) -> None:
+    if not workspace.is_dir() or workspace.is_symlink():
+        raise SandboxError("Workspace deve ser um diretório real.")
+    workspace.chmod(0o555)
+
+
 def _validate_container(
     details: dict[str, object], image: str, workspace: Path
 ) -> None:
@@ -128,7 +192,13 @@ def _validate_container(
         (host.get("NetworkMode") == "none", "rede do container não está bloqueada"),
         (host.get("PidsLimit") == PID_LIMIT, "limite de PIDs ausente"),
         (host.get("Memory") == MEMORY_BYTES, "limite de memória ausente"),
+        (host.get("MemorySwap") == MEMORY_BYTES, "limite de swap ausente"),
         (host.get("NanoCpus") == 1_000_000_000, "limite de CPU ausente"),
+        (
+            isinstance(host.get("LogConfig"), dict)
+            and host["LogConfig"].get("Type") == "none",
+            "logs do container não estão desabilitados",
+        ),
     )
     for passed, reason in requirements:
         if not passed:
@@ -139,10 +209,12 @@ def _validate_container(
         isinstance(option, str) for option in security_options
     ):
         raise SandboxError("Docker retornou SecurityOpt inválido.")
-    if not any(
-        option.startswith("no-new-privileges") for option in security_options
-    ):
-        raise SandboxError("no-new-privileges não está ativo.")
+    no_new_privileges = [
+        option for option in security_options
+        if option.startswith("no-new-privileges")
+    ]
+    if no_new_privileges != ["no-new-privileges=true"]:
+        raise SandboxError("no-new-privileges não está ativo estritamente.")
     seccomp_profiles = [
         option.partition("=")[2]
         for option in security_options
@@ -277,20 +349,22 @@ class DockerSandbox:
         if self._docker_config is None:
             raise SandboxError("DockerSandbox deve ser usado dentro de um context manager.")
         try:
-            return subprocess.run(
-                [self.binary, *arguments],
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                env=self.environment,
-                timeout=timeout,
-                check=False,
+            process, stdout_reader, stderr_reader = _start_bounded_process(
+                [self.binary, *arguments], self.environment
             )
-        except subprocess.TimeoutExpired as exc:
-            raise SandboxError("Comando Docker excedeu o timeout.") from exc
         except OSError as exc:
             raise SandboxError("Não foi possível iniciar o cliente Docker.") from exc
+        try:
+            returncode = process.wait(timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            process.kill()
+            process.wait()
+            _bounded_process_output(stdout_reader, stderr_reader)
+            raise SandboxError("Comando Docker excedeu o timeout.") from exc
+        stdout, stderr = _bounded_process_output(stdout_reader, stderr_reader)
+        return subprocess.CompletedProcess(
+            [self.binary, *arguments], returncode, stdout, stderr
+        )
 
     def preflight(self, require_image: bool = True) -> DockerCapabilities:
         if not self.binary:
@@ -362,7 +436,9 @@ class DockerSandbox:
             "--security-opt=no-new-privileges=true",
             f"--pids-limit={PID_LIMIT}",
             f"--memory={MEMORY_BYTES}",
+            f"--memory-swap={MEMORY_BYTES}",
             f"--cpus={CPU_LIMIT}",
+            "--log-driver=none",
             f"--user={CONTAINER_USER}",
             "--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m,mode=1777",
             "--tmpfs=/var/tmp:rw,exec,nosuid,nodev,size=1g,mode=1777",
@@ -403,17 +479,22 @@ class DockerSandbox:
 
     def _stop(self, container_id: str) -> None:
         stopped = self._docker(("stop", "--time=1", container_id), timeout=5)
-        if stopped.returncode == 0:
-            return
-        state = self._docker(
-            ("inspect", "--format", "{{.State.Running}}", container_id)
-        )
-        if state.returncode != 0:
-            raise SandboxError("Não foi possível confirmar o estado do container.")
-        if state.stdout.strip() == "true":
+        if stopped.returncode != 0 and self._container_running(container_id):
             killed = self._docker(("kill", container_id), timeout=5)
             if killed.returncode != 0:
                 raise SandboxError("Container não parou após stop; kill também falhou.")
+        deadline = time.monotonic() + 5
+        while self._container_running(container_id):
+            if time.monotonic() >= deadline:
+                raise SandboxError("Container continua em execução após stop/kill.")
+            time.sleep(0.05)
+
+    def _container_running(self, container_id: str) -> bool:
+        details = self._inspect(container_id)
+        state = details.get("State")
+        if not isinstance(state, dict) or not isinstance(state.get("Running"), bool):
+            raise SandboxError("Docker inspect não confirmou o estado do container.")
+        return state["Running"]
 
     def _remove(self, container_id: str) -> bool:
         removed = self._docker(("rm", "--force", container_id), timeout=10)
@@ -449,63 +530,79 @@ class DockerSandbox:
             raise SandboxError("Entrypoint fora da allowlist da prova.")
         path = _workspace_path(workspace)
         container_id = self._create(path, command, entrypoint)
-        process: subprocess.Popen[str] | None = None
+        process: subprocess.Popen[bytes] | None = None
+        stdout_reader: _BoundedOutput | None = None
+        stderr_reader: _BoundedOutput | None = None
         stdout = ""
         stderr = ""
         timed_out = False
         cancelled = False
+        started = False
+        stopped = False
         try:
             details = self._inspect(container_id)
             _validate_container(details, self.image, path)
             if cancel_event and cancel_event.is_set():
                 cancelled = True
                 self._stop(container_id)
+                stopped = True
             else:
                 if not self.binary:
                     raise SandboxError("Docker CLI ausente; execução bloqueada.")
-                process = subprocess.Popen(
-                    [self.binary, "start", "--attach", container_id],
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    env=self.environment,
-                )
+                try:
+                    process, stdout_reader, stderr_reader = _start_bounded_process(
+                        [self.binary, "start", "--attach", container_id],
+                        self.environment,
+                    )
+                except OSError as exc:
+                    raise SandboxError("Não foi possível iniciar o container Docker.") from exc
                 deadline = time.monotonic() + timeout
-                while True:
+                startup_deadline = min(
+                    deadline, time.monotonic() + STARTUP_GRACE_SECONDS
+                )
+                while process.poll() is None and not started:
+                    started = self._container_running(container_id)
+                    if started:
+                        break
+                    if time.monotonic() >= startup_deadline:
+                        timed_out = time.monotonic() >= deadline
+                        break
+                    time.sleep(0.05)
+                if not started and process.poll() is None:
+                    self._stop(container_id)
+                    stopped = True
+                while started and process.poll() is None:
                     if cancel_event and cancel_event.is_set():
                         cancelled = True
                         self._stop(container_id)
+                        stopped = True
                         break
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
+                    if time.monotonic() >= deadline:
                         timed_out = True
                         self._stop(container_id)
+                        stopped = True
                         break
-                    try:
-                        stdout, stderr = process.communicate(
-                            timeout=min(0.1, remaining)
-                        )
-                        break
-                    except subprocess.TimeoutExpired:
-                        continue
+                    time.sleep(0.05)
         finally:
             try:
                 if process is not None:
                     try:
                         if process.poll() is None:
-                            self._stop(container_id)
+                            if not stopped:
+                                self._stop(container_id)
+                                stopped = True
                     finally:
                         if process.poll() is None:
                             process.kill()
-                        try:
-                            stdout, stderr = process.communicate(timeout=5)
-                        except subprocess.TimeoutExpired:
-                            process.kill()
-                            stdout, stderr = process.communicate()
-                    stdout = stdout or ""
-                    stderr = stderr or ""
+                        process.wait(timeout=5)
+                    if stdout_reader is not None and stderr_reader is not None:
+                        stdout, stderr = _bounded_process_output(
+                            stdout_reader, stderr_reader
+                        )
+                if not stopped:
+                    if self._container_running(container_id):
+                        self._stop(container_id)
+                    stopped = True
             finally:
                 removed = self._remove(container_id)
 
@@ -517,6 +614,10 @@ class DockerSandbox:
             timed_out=timed_out,
             cancelled=cancelled,
             removed=removed,
+            started=started,
+            stopped=stopped,
+            stdout_truncated=stdout_reader.truncated if stdout_reader else False,
+            stderr_truncated=stderr_reader.truncated if stderr_reader else False,
         )
 
 
@@ -535,11 +636,17 @@ grep -Eq '^Seccomp:[[:space:]]*2$' /proc/self/status
 grep -Eq '^NoNewPrivs:[[:space:]]*1$' /proc/self/status
 grep -Eq '^CapEff:[[:space:]]*0+$' /proc/self/status
 test "$(cat /sys/fs/cgroup/memory.max)" = "2147483648"
+test "$(cat /sys/fs/cgroup/memory.swap.max)" = "0"
 test "$(cat /sys/fs/cgroup/pids.max)" = "64"
 test "$(cat /sys/fs/cgroup/cpu.max)" = "100000 100000"
 test ! -e "$1"
 test ! -S /var/run/docker.sock
 test ! -S /run/docker.sock
+test -r "$2"
+test -x "$2"
+if /bin/sh -c ': > "$2/.factory001-write-test"' 2>/dev/null; then
+  exit 33
+fi
 test -z "${COPILOT_GITHUB_TOKEN+x}"
 test -z "${GH_TOKEN+x}"
 test -z "${GITHUB_TOKEN+x}"
@@ -554,12 +661,25 @@ printf '%s\\n' FACTORY001_NEGATIVE_CONTROLS_PASS
 
 
 def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
+    fake_credentials = _fake_credentials()
+    _require(
+        all(
+            sandbox._extra_environment.get(name) == value
+            for name, value in fake_credentials.items()
+        ),
+        "A prova não recebeu os valores fictícios previstos para testar o filtro.",
+    )
+    _require(
+        not any(name in sandbox.environment for name in _CREDENTIAL_ENV_VARS),
+        "Variável de credencial fictícia alcançou o cliente Docker.",
+    )
     capabilities = sandbox.preflight()
     with tempfile.TemporaryDirectory(prefix="ch-factory001-proof-") as root:
         root_path = Path(root)
         workspace = root_path / "workspace"
         outside = root_path / "host-canary"
         workspace.mkdir(mode=0o700)
+        _prepare_workspace(workspace)
         outside.write_text("factory-001-host-only-canary", encoding="utf-8")
 
         version = sandbox.execute(("--version",), workspace, timeout=15)
@@ -579,7 +699,7 @@ def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
         )
 
         probe = sandbox.execute(
-            ("-c", _security_probe_script(), "--", str(outside)),
+            ("-c", _security_probe_script(), "--", str(outside), str(workspace)),
             workspace,
             timeout=10,
             entrypoint="/bin/sh",
@@ -618,14 +738,14 @@ def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
             timer.cancel()
             timer.join()
         _require(
-            cancelled.cancelled and cancelled.removed,
+            cancelled.cancelled
+            and cancelled.started
+            and cancelled.stopped
+            and cancelled.removed,
             "Cancelamento não removeu o container.",
         )
 
-    _require(
-        not any(name in sandbox.environment for name in _CREDENTIAL_ENV_VARS),
-        "Variável de credencial fictícia alcançou o cliente Docker.",
-    )
+    results = (version, help_result, probe, timed_out, cancelled)
     return {
         "status": "PASS",
         "cli_version": CLI_VERSION,
@@ -634,8 +754,23 @@ def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
         "docker_compose": capabilities.compose_version or "indisponível (não requerido)",
         "rootless": capabilities.rootless,
         "seccomp_default": capabilities.seccomp,
-        "credentials_used": False,
-        "model_calls": 0,
+        "credentials": {
+            "real_values_supplied": False,
+            "fake_values_injected_for_filter_test": True,
+            "known_credential_variables_forwarded": 0,
+            "scope": "Apenas variáveis conhecidas; não é inventário do host.",
+        },
+        "model_calls_initiated": 0,
+        "model_call_scope": (
+            "A prova executou apenas --version, --help, probes de segurança e sleep; "
+            "não é telemetria do provedor."
+        ),
+        "output_capture": {
+            "limit_bytes_per_stream": OUTPUT_LIMIT_BYTES,
+            "stdout_truncated": any(result.stdout_truncated for result in results),
+            "stderr_truncated": any(result.stderr_truncated for result in results),
+            "container_log_driver": "none",
+        },
         "negative_controls": [
             "non-root",
             "seccomp",
@@ -643,11 +778,17 @@ def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
             "cap-drop-all",
             "read-only-rootfs",
             "host-file-unavailable",
+            "workspace-readable-by-uid-10001",
+            "workspace-not-writable-by-uid-10001",
             "no-host-credentials",
             "no-docker-socket",
             "network-none",
+            "swap-disabled",
+            "container-logs-disabled",
         ],
         "timeout_container_removed": timed_out.removed,
+        "cancelled_container_started": cancelled.started,
+        "cancelled_container_stopped": cancelled.stopped,
         "cancelled_container_removed": cancelled.removed,
     }
 

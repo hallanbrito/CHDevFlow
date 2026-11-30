@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import json
 import os
 from pathlib import Path
+import stat
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -10,13 +14,18 @@ from scripts.factory_001_docker_sandbox import (
     IMAGE_DIGESTS,
     IMAGE_REPOSITORY,
     MEMORY_BYTES,
+    OUTPUT_LIMIT_BYTES,
     PID_LIMIT,
     TMPFS_DEFAULT_SIZE_BYTES,
     TMPFS_SIZE_BYTES,
     WORKSPACE_TARGET,
     DockerSandbox,
     SandboxError,
+    _bounded_process_output,
     _docker_environment,
+    _fake_credentials,
+    _prepare_workspace,
+    _start_bounded_process,
     _validate_container,
     image_reference,
 )
@@ -60,6 +69,35 @@ class DockerSandboxUnitTests(unittest.TestCase):
         with self.assertRaisesRegex(SandboxError, "socket Unix"):
             _docker_environment({"DOCKER_HOST": "tcp://example.invalid:2375"}, "/tmp/config")
 
+    def test_workspace_is_readable_but_not_writable_by_container_user(self):
+        with tempfile.TemporaryDirectory() as root:
+            workspace = Path(root) / "workspace"
+            workspace.mkdir(mode=0o700)
+
+            _prepare_workspace(workspace)
+
+            self.assertEqual(stat.S_IMODE(workspace.stat().st_mode), 0o555)
+
+    def test_stdout_and_stderr_capture_are_bounded(self):
+        process, stdout_reader, stderr_reader = _start_bounded_process(
+            [
+                sys.executable,
+                "-c",
+                "import sys; "
+                "sys.stdout.write('o' * 1000000); "
+                "sys.stderr.write('e' * 1000000)",
+            ],
+            {"PATH": os.defpath},
+        )
+
+        self.assertEqual(process.wait(timeout=5), 0)
+        stdout, stderr = _bounded_process_output(stdout_reader, stderr_reader)
+
+        self.assertEqual(len(stdout.encode("utf-8")), OUTPUT_LIMIT_BYTES)
+        self.assertEqual(len(stderr.encode("utf-8")), OUTPUT_LIMIT_BYTES)
+        self.assertTrue(stdout_reader.truncated)
+        self.assertTrue(stderr_reader.truncated)
+
     def _valid_inspect(self, workspace: Path) -> dict[str, object]:
         image, _ = image_reference("x86_64")
         return {
@@ -82,7 +120,9 @@ class DockerSandboxUnitTests(unittest.TestCase):
                 "NetworkMode": "none",
                 "PidsLimit": PID_LIMIT,
                 "Memory": MEMORY_BYTES,
+                "MemorySwap": MEMORY_BYTES,
                 "NanoCpus": 1_000_000_000,
+                "LogConfig": {"Type": "none", "Config": {}},
                 "Tmpfs": {
                     "/tmp": (
                         "rw,nosuid,nodev,noexec,"
@@ -127,6 +167,8 @@ class DockerSandboxUnitTests(unittest.TestCase):
                     ]
                 },
             ),
+            ("swap", {"MemorySwap": MEMORY_BYTES * 2}),
+            ("container logs", {"LogConfig": {"Type": "json-file", "Config": {}}}),
             (
                 "tmpfs flags",
                 {
@@ -170,6 +212,22 @@ class DockerSandboxUnitTests(unittest.TestCase):
                     _validate_container(
                         details, image_reference("x86_64")[0], workspace
                     )
+
+    def test_inspect_requires_exact_no_new_privileges_value(self):
+        workspace = Path("/tmp/workspace")
+        image, _ = image_reference("x86_64")
+        invalid_options = (
+            ["no-new-privileges=false"],
+            ["no-new-privileges"],
+            ["no-new-privileges=true-extra"],
+            ["no-new-privileges=true", "no-new-privileges=true"],
+        )
+        for options in invalid_options:
+            with self.subTest(options=options):
+                details = self._valid_inspect(workspace)
+                details["HostConfig"]["SecurityOpt"] = options
+                with self.assertRaisesRegex(SandboxError, "estritamente"):
+                    _validate_container(details, image, workspace)
 
     def test_inspect_rejects_extra_mounts_and_credential_environment(self):
         workspace = Path("/tmp/workspace")
@@ -221,26 +279,30 @@ class DockerSandboxUnitTests(unittest.TestCase):
 class DockerSandboxIntegrationTests(unittest.TestCase):
     def test_official_cli_and_negative_sandbox_controls(self):
         from scripts.factory_001_docker_sandbox import run_acceptance
-        import json
 
-        fake = "FACTORY001-FAKE-CREDENTIAL-NOT-VALID"
-        extra_environment = {
-            name: fake
-            for name in (
-                "COPILOT_GITHUB_TOKEN",
-                "GH_TOKEN",
-                "GITHUB_TOKEN",
-                "OPENAI_API_KEY",
-            )
-        }
-        with DockerSandbox(extra_environment=extra_environment) as sandbox:
+        with DockerSandbox(extra_environment=_fake_credentials()) as sandbox:
             evidence = run_acceptance(sandbox)
 
         print("FACTORY001_DOCKER_EVIDENCE " + json.dumps(evidence, sort_keys=True))
         self.assertEqual(evidence["status"], "PASS")
-        self.assertFalse(evidence["credentials_used"])
-        self.assertEqual(evidence["model_calls"], 0)
+        self.assertEqual(
+            evidence["credentials"],
+            {
+                "real_values_supplied": False,
+                "fake_values_injected_for_filter_test": True,
+                "known_credential_variables_forwarded": 0,
+                "scope": "Apenas variáveis conhecidas; não é inventário do host.",
+            },
+        )
+        self.assertEqual(evidence["model_calls_initiated"], 0)
+        self.assertIn("não é telemetria", evidence["model_call_scope"])
+        self.assertEqual(
+            evidence["output_capture"]["limit_bytes_per_stream"], OUTPUT_LIMIT_BYTES
+        )
+        self.assertEqual(evidence["output_capture"]["container_log_driver"], "none")
         self.assertTrue(evidence["timeout_container_removed"])
+        self.assertTrue(evidence["cancelled_container_started"])
+        self.assertTrue(evidence["cancelled_container_stopped"])
         self.assertTrue(evidence["cancelled_container_removed"])
 
 
