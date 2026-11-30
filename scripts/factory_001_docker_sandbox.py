@@ -714,7 +714,13 @@ def run_acceptance(sandbox: DockerSandbox) -> dict[str, object]:
         )
 
         probe = sandbox.execute(
-            ("-c", _security_probe_script(), "--", str(outside), str(workspace)),
+            (
+                "-c",
+                _security_probe_script(),
+                "--",
+                str(outside),
+                WORKSPACE_TARGET,
+            ),
             workspace,
             timeout=10,
             entrypoint="/bin/sh",
